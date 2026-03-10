@@ -1,0 +1,23 @@
+{
+  "name": "arsip-digital",
+  "version": "1.0.0",
+  "description": "Aplikasi Arsip Digital PDF — PWA Offline-First",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "init-db": "node init.cjs"
+  },
+  "dependencies": {
+    "appwrite": "^23.0.0",
+    "dotenv": "^17.3.1",
+    "idb": "^8.0.3"
+  },
+  "devDependencies": {
+    "node-appwrite": "^22.1.3",
+    "vite": "^7.3.1",
+    "vite-plugin-pwa": "^1.2.0"
+  }
+}
