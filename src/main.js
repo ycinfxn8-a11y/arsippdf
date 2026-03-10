@@ -18,7 +18,7 @@
 
 import { openDB } from 'idb';
 import { Client, Account, Databases, Storage, Query, ID, Permission, Role } from 'appwrite';
-import { registerSW } from 'virtual:pwa-register';
+
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. CONFIG & CONSTANTS
@@ -1782,6 +1782,46 @@ async function pageSettings() {
 // 11. APP BOOTSTRAP
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ─────────────────────────────────────────────────────────────────────────────
+// SERVICE WORKER REGISTRATION
+// ─────────────────────────────────────────────────────────────────────────────
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+
+  window.addEventListener('load', async () => {
+    try {
+      const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/', type: 'classic' });
+
+      // Deteksi SW baru tersedia
+      reg.addEventListener('updatefound', () => {
+        const newWorker = reg.installing;
+        if (!newWorker) return;
+        newWorker.addEventListener('statechange', () => {
+          if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+            // Tampilkan notifikasi update tersedia
+            toast.show('Update tersedia. Muat ulang untuk memperbarui.', 'info', 8000);
+          }
+        });
+      });
+
+      // Kirim SKIP_WAITING jika ada SW waiting
+      if (reg.waiting) {
+        reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+      }
+
+      // Auto reload setelah SW baru aktif
+      let refreshing = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!refreshing) { refreshing = true; window.location.reload(); }
+      });
+
+      console.log('[SW] Registered:', reg.scope);
+    } catch (err) {
+      console.warn('[SW] Registration failed:', err.message);
+    }
+  });
+}
+
 function injectStyles() {
   const style = document.createElement('style');
   style.textContent = CSS;
@@ -1805,8 +1845,8 @@ async function main() {
   registerRoutes();
   sync.init();
 
-  // Register PWA service worker
-  registerSW({ immediate: true }).catch(() => {});
+  // Register Service Worker
+  registerServiceWorker();
 
   // Init store (try to restore session)
   await store.init();
