@@ -5,7 +5,18 @@ export default defineConfig({
   plugins: [
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.svg', 'icons/*.svg'],
+
+      // Gunakan sw.js custom di public/ sebagai base,
+      // Workbox akan inject precache manifest ke dalamnya.
+      strategies: 'injectManifest',
+      srcDir: 'public',
+      filename: 'sw.js',
+
+      // Inject tag <script> registrasi SW otomatis ke index.html
+      injectRegister: 'script',
+
+      includeAssets: ['favicon.svg'],
+
       manifest: {
         name: 'Arsip Digital',
         short_name: 'Arsip',
@@ -20,23 +31,15 @@ export default defineConfig({
           { src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
         ],
       },
-      workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
-        runtimeCaching: [
-          {
-            urlPattern: /^https:\/\/cloud\.appwrite\.io\/v1\/storage/,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'appwrite-files',
-              expiration: { maxEntries: 50, maxAgeSeconds: 7 * 24 * 60 * 60 },
-            },
-          },
-          {
-            urlPattern: /^https:\/\/fonts\.googleapis\.com/,
-            handler: 'StaleWhileRevalidate',
-            options: { cacheName: 'google-fonts' },
-          },
-        ],
+
+      // Aktifkan SW saat npm run dev
+      devOptions: {
+        enabled: true,
+        type: 'module',
+      },
+
+      injectManifest: {
+        globPatterns: ['**/*.{js,css,html,svg,woff2}'],
       },
     }),
   ],
