@@ -1829,7 +1829,7 @@ async function pageSettings() {
       <div class="card">
         <div style="font-size:13px;font-weight:600;color:var(--c-muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:16px">Tentang Aplikasi</div>
         <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;color:var(--c-muted)">
-          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b3</span></div>
+          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b4</span></div>
           <div style="display:flex;justify-content:space-between"><span>Platform</span><span>PWA (Offline-First)</span></div>
           <div style="display:flex;justify-content:space-between"><span>Backend</span><span>Appwrite Cloud</span></div>
           <div style="display:flex;justify-content:space-between"><span>Cache lokal</span><span>IndexedDB</span></div>
@@ -1871,6 +1871,167 @@ async function pageSettings() {
 // ─────────────────────────────────────────────────────────────────────────────
 // 11. APP BOOTSTRAP
 // ─────────────────────────────────────────────────────────────────────────────
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SHARED VIEWER — halaman publik /shared/:token (tanpa login)
+// ─────────────────────────────────────────────────────────────────────────────
+async function pageSharedViewer(token) {
+  // Render shell minimal tanpa sidebar (halaman publik)
+  document.getElementById('app').innerHTML = `
+    <div style="min-height:100vh;display:flex;flex-direction:column;background:var(--c-bg)">
+      <div style="height:56px;border-bottom:1px solid var(--c-border);display:flex;align-items:center;padding:0 24px;gap:12px;background:var(--c-bg)">
+        ${ICONS.logo}
+        <span style="font-weight:700;font-size:15px">Arsip Digital</span>
+        <span style="color:var(--c-border2);font-size:18px">|</span>
+        <span style="font-size:13px;color:var(--c-muted)">Dokumen Dibagikan</span>
+      </div>
+      <div id="shared-content" style="flex:1;display:flex;align-items:center;justify-content:center;padding:32px">
+        <div class="spinner" style="width:36px;height:36px;border-width:3px"></div>
+      </div>
+    </div>
+  `;
+
+  const container = document.getElementById('shared-content');
+
+  function showError(msg) {
+    container.innerHTML = `
+      <div style="text-align:center;padding:48px;max-width:400px">
+        <div style="width:56px;height:56px;background:var(--c-surface);border:1px solid var(--c-border);border-radius:var(--radius-lg);display:flex;align-items:center;justify-content:center;margin:0 auto 16px;color:var(--c-red)">${ICONS.file}</div>
+        <div style="font-size:16px;font-weight:700;margin-bottom:8px">Tautan Tidak Valid</div>
+        <div style="font-size:13px;color:var(--c-muted);line-height:1.6">${msg}</div>
+      </div>`;
+  }
+
+  try {
+    // 1. Cari shared_link berdasarkan token
+    const res = await databases.listDocuments(CFG.dbId, CFG.colLinks, [
+      Query.equal('token', token),
+      Query.limit(1),
+    ]);
+
+    if (res.total === 0) {
+      showError('Tautan tidak ditemukan atau sudah dihapus.');
+      return;
+    }
+
+    const link = res.documents[0];
+
+    // 2. Cek expiry
+    if (link.expiresAt && new Date(link.expiresAt) < new Date()) {
+      showError('Tautan ini sudah kedaluwarsa.');
+      return;
+    }
+
+    // 3. Ambil dokumen (koleksi isPublic=true atau via permission any)
+    let doc;
+    try {
+      doc = await databases.getDocument(CFG.dbId, CFG.colDocs, link.documentId);
+    } catch (e) {
+      showError('Dokumen tidak ditemukan atau tidak dapat diakses.');
+      return;
+    }
+
+    // 4. Tampilkan info dokumen + viewer
+    container.innerHTML = `
+      <div style="width:100%;max-width:960px;display:flex;flex-direction:column;gap:16px">
+        <div style="display:flex;align-items:center;gap:14px;padding:16px 20px;background:var(--c-bg);border:1px solid var(--c-border);border-radius:var(--radius)">
+          <div style="color:var(--c-red);flex-shrink:0">${ICONS.pdf}</div>
+          <div style="flex:1;min-width:0">
+            <div style="font-weight:700;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${doc.title}</div>
+            <div style="font-size:12px;color:var(--c-muted);margin-top:2px">${fmtSize(doc.fileSize)} · Dibagikan ${fmtDate(link.$createdAt)}</div>
+          </div>
+          ${link.allowDownload
+            ? `<button id="btn-shared-dl" class="btn btn-secondary btn-sm">${ICONS.download} Unduh</button>`
+            : ''}
+        </div>
+        <div id="shared-pdf-wrap" style="height:75vh;border:1px solid var(--c-border);border-radius:var(--radius);overflow:hidden;background:var(--c-surface);display:flex;align-items:center;justify-content:center">
+          <div class="spinner" style="width:36px;height:36px;border-width:3px"></div>
+        </div>
+      </div>
+    `;
+
+    // 5. Load PDF — gunakan endpoint view publik (dokumen harus isPublic=true
+    //    ATAU bucket permission mengizinkan Role.any() read)
+    const pdfWrap = document.getElementById('shared-pdf-wrap');
+    const base    = CFG.endpoint.replace(/\/+$/, '');
+    const viewUrl = `${base}/storage/buckets/${CFG.bucketId}/files/${doc.fileId}/view?project=${CFG.projectId}`;
+
+    // Cek apakah URL dapat diakses tanpa auth
+    try {
+      const probe = await fetch(viewUrl, { method: 'HEAD' });
+      if (probe.ok) {
+        // File publik — render langsung via iframe
+        pdfWrap.innerHTML = `<iframe src="${viewUrl}" style="width:100%;height:100%;border:none" title="${doc.title}"></iframe>`;
+      } else {
+        // File privat — butuh JWT, hanya bisa jika user sudah login
+        const session = await account.getSession('current').catch(() => null);
+        if (!session) {
+          pdfWrap.innerHTML = `
+            <div style="text-align:center;padding:32px;color:var(--c-muted)">
+              <div style="margin-bottom:12px">${ICONS.user}</div>
+              <div style="font-weight:600;margin-bottom:6px;color:var(--c-text)">Login diperlukan</div>
+              <div style="font-size:13px;margin-bottom:16px">File ini bersifat privat. Silakan login untuk melihatnya.</div>
+              <button class="btn btn-primary" id="btn-shared-login">Login</button>
+            </div>`;
+          document.getElementById('btn-shared-login')?.addEventListener('click', () => {
+            sessionStorage.setItem('redirect_after_login', location.pathname);
+            router.navigate('login');
+          });
+          return;
+        }
+        // User sudah login — ambil JWT dan render
+        const jwt = await account.createJWT();
+        const res2 = await fetch(viewUrl, { headers: { 'X-Appwrite-JWT': jwt.jwt, 'X-Appwrite-Project': CFG.projectId } });
+        if (!res2.ok) throw new Error(`HTTP ${res2.status}`);
+        const blob = await res2.blob();
+        const blobUrl = URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
+        pdfWrap.innerHTML = `<iframe src="${blobUrl}" style="width:100%;height:100%;border:none" title="${doc.title}"></iframe>`;
+      }
+    } catch (fetchErr) {
+      pdfWrap.innerHTML = `
+        <div style="text-align:center;padding:32px;color:var(--c-muted)">
+          <div style="font-weight:600;margin-bottom:6px;color:var(--c-text)">Gagal memuat file</div>
+          <div style="font-size:12px">${fetchErr.message}</div>
+        </div>`;
+    }
+
+    // 6. Tombol unduh
+    document.getElementById('btn-shared-dl')?.addEventListener('click', async () => {
+      const btn = document.getElementById('btn-shared-dl');
+      btn.disabled = true;
+      try {
+        const session = await account.getSession('current').catch(() => null);
+        let blob;
+        if (session) {
+          const jwt = await account.createJWT();
+          const dlUrl = `${base}/storage/buckets/${CFG.bucketId}/files/${doc.fileId}/download?project=${CFG.projectId}`;
+          const r = await fetch(dlUrl, { headers: { 'X-Appwrite-JWT': jwt.jwt, 'X-Appwrite-Project': CFG.projectId } });
+          blob = await r.blob();
+        } else {
+          const dlUrl = `${base}/storage/buckets/${CFG.bucketId}/files/${doc.fileId}/download?project=${CFG.projectId}`;
+          const r = await fetch(dlUrl);
+          if (!r.ok) throw new Error('Login diperlukan untuk mengunduh file privat');
+          blob = await r.blob();
+        }
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = doc.fileName || 'dokumen.pdf';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { a.remove(); URL.revokeObjectURL(a.href); }, 1000);
+        toast.show('Mengunduh...', 'success');
+      } catch (e) {
+        toast.show('Unduh gagal: ' + e.message, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+  } catch (err) {
+    console.error('[SharedViewer]', err);
+    showError('Terjadi kesalahan: ' + (err.message || 'tidak diketahui'));
+  }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SERVICE WORKER REGISTRATION
@@ -1927,6 +2088,7 @@ function registerRoutes() {
   router.register('viewer',     (p) => pageViewer(p));
   router.register('categories', () => pageCategories());
   router.register('settings',   () => pageSettings());
+  router.register('shared',     (p) => pageSharedViewer(p.token));
 }
 
 async function main() {
@@ -1941,8 +2103,22 @@ async function main() {
   // Init store (try to restore session)
   await store.init();
 
+  // Cek apakah URL adalah shared link: /shared/:token
+  const sharedMatch = location.pathname.match(/^\/shared\/([^/]+)/);
+  if (sharedMatch) {
+    router.navigate('shared', { token: sharedMatch[1] });
+    return;
+  }
+
   // Route based on auth state
   if (store.state.user) {
+    // Cek redirect setelah login (dari shared page)
+    const redirectPath = sessionStorage.getItem('redirect_after_login');
+    if (redirectPath) {
+      sessionStorage.removeItem('redirect_after_login');
+      const m = redirectPath.match(/^\/shared\/([^/]+)/);
+      if (m) { router.navigate('shared', { token: m[1] }); return; }
+    }
     router.navigate('dashboard');
   } else {
     router.navigate('login');
