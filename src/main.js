@@ -440,10 +440,21 @@ async function getDB() {
   return _db;
 }
 
+// Normalisasi dokumen Appwrite → format IDB (keyPath: 'id')
+// Appwrite memakai $id, $createdAt, $updatedAt — IDB butuh field 'id' biasa.
+function normalize(doc) {
+  return {
+    ...doc,
+    id:         doc.id        || doc.$id         || '',
+    createdAt:  doc.createdAt || doc.$createdAt  || '',
+    updatedAt:  doc.updatedAt || doc.$updatedAt  || '',
+  };
+}
+
 const idb = {
   async putMeta(doc) {
     const db = await getDB();
-    return db.put('documents_meta', { ...doc, cachedAt: Date.now() });
+    return db.put('documents_meta', { ...normalize(doc), cachedAt: Date.now() });
   },
   async getMeta(id) {
     const db = await getDB();
@@ -493,7 +504,7 @@ const idb = {
   },
   async putCategory(cat) {
     const db = await getDB();
-    return db.put('categories_cache', cat);
+    return db.put('categories_cache', normalize(cat));
   },
   async getAllCategories() {
     const db = await getDB();
@@ -1739,7 +1750,7 @@ async function pageSettings() {
       <div class="card">
         <div style="font-size:13px;font-weight:600;color:var(--c-muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:16px">Tentang Aplikasi</div>
         <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;color:var(--c-muted)">
-          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0</span></div>
+          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b2</span></div>
           <div style="display:flex;justify-content:space-between"><span>Platform</span><span>PWA (Offline-First)</span></div>
           <div style="display:flex;justify-content:space-between"><span>Backend</span><span>Appwrite Cloud</span></div>
           <div style="display:flex;justify-content:space-between"><span>Cache lokal</span><span>IndexedDB</span></div>
