@@ -564,13 +564,29 @@ const aw = {
   async deleteFile(fileId) {
     return storage.deleteFile(CFG.bucketId, fileId);
   },
-  getFileViewUrl(fileId) {
-    return storage.getFileView(CFG.bucketId, fileId).toString();
-  },
+  // Download file sebagai Blob menggunakan fetch + JWT session token
   async downloadFileBlob(fileId) {
-    const url = storage.getFileDownload(CFG.bucketId, fileId).toString();
-    const res = await fetch(url);
+    // Ambil JWT session aktif dari Appwrite
+    const jwt = await account.createJWT();
+    const base = CFG.endpoint.replace(/\/+$/, '');
+    const url  = `${base}/storage/buckets/${CFG.bucketId}/files/${fileId}/download?project=${CFG.projectId}`;
+    const res  = await fetch(url, {
+      headers: {
+        'X-Appwrite-JWT': jwt.jwt,
+        'X-Appwrite-Project': CFG.projectId,
+      },
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => res.statusText);
+      throw new Error(`HTTP ${res.status}: ${text}`);
+    }
     return res.blob();
+  },
+
+  // URL view langsung dengan JWT sebagai query param (untuk iframe fallback)
+  getFileViewUrl(fileId) {
+    const base = CFG.endpoint.replace(/\/+$/, '');
+    return `${base}/storage/buckets/${CFG.bucketId}/files/${fileId}/view?project=${CFG.projectId}`;
   },
 
   // Categories
@@ -1540,46 +1556,109 @@ async function pageViewer({ id, fileId }) {
   // Load PDF
   const pdfContainer = document.getElementById('pdf-container');
   async function loadPDF() {
+    showPDFLoading();
     try {
-      let blobUrl;
+      // 1. Cache IDB dulu (offline-first)
       const cached = await idb.getBlob(fileId);
       if (cached) {
-        blobUrl = URL.createObjectURL(cached);
-      } else if (navigator.onLine) {
-        const blob = await aw.downloadFileBlob(fileId);
-        await idb.putBlob(fileId, blob);
-        blobUrl = URL.createObjectURL(blob);
-      } else {
-        pdfContainer.innerHTML = `<div style="text-align:center;padding:40px;color:var(--c-muted)">${ICONS.wifi_off}<br><br>File belum tersedia offline</div>`;
+        const ok = await validateAndRenderBlob(cached, 'cache');
+        if (ok) return;
+        // Cache corrupt — hapus dan fetch ulang
+        await idb.deleteBlob(fileId);
+      }
+
+      if (!navigator.onLine) {
+        showPDFError('File belum tersedia offline. Buka dokumen ini saat online terlebih dahulu.');
         return;
       }
-      pdfContainer.innerHTML = `<iframe src="${blobUrl}#toolbar=1" style="width:100%;height:100%;border:none"></iframe>`;
-      if (navigator.onLine) {
+
+      // 2. Fetch via JWT
+      const blob = await aw.downloadFileBlob(fileId);
+      const ok   = await validateAndRenderBlob(blob, 'fetch');
+      if (ok) {
+        await idb.putBlob(fileId, blob);
         await aw.updateDocument(id, { viewCount: (doc?.viewCount || 0) + 1, lastOpened: new Date().toISOString() }).catch(() => {});
         await aw.log('view', id);
       }
-    } catch {
-      pdfContainer.innerHTML = `<div style="text-align:center;padding:40px;color:var(--c-muted)">Gagal memuat dokumen</div>`;
+    } catch (err) {
+      console.error('[Viewer] loadPDF error:', err);
+      showPDFError(err.message || 'Terjadi kesalahan saat memuat dokumen.');
     }
+  }
+
+  // Validasi magic bytes PDF (%PDF-) sebelum render
+  async function validateAndRenderBlob(blob, source) {
+    try {
+      const header = await blob.slice(0, 5).text();
+      if (!header.startsWith('%PDF')) {
+        console.warn(`[Viewer] Blob dari ${source} bukan PDF valid. Header:`, JSON.stringify(header));
+        // Coba parse sebagai JSON untuk lihat error Appwrite
+        const text = await blob.text();
+        let msg = 'File bukan PDF valid';
+        try {
+          const json = JSON.parse(text);
+          msg = json.message || json.type || msg;
+        } catch {}
+        showPDFError(msg);
+        return false;
+      }
+      const url = URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
+      renderPDF(url);
+      return true;
+    } catch (e) {
+      showPDFError(e.message);
+      return false;
+    }
+  }
+
+  function renderPDF(src) {
+    pdfContainer.innerHTML = `<iframe src="${src}" style="width:100%;height:100%;border:none;display:block" title="PDF Viewer"></iframe>`;
+  }
+
+  function showPDFLoading() {
+    pdfContainer.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%"><div class="spinner" style="width:36px;height:36px;border-width:3px"></div></div>`;
+  }
+
+  function showPDFError(msg) {
+    pdfContainer.innerHTML = `
+      <div style="text-align:center;padding:48px;color:var(--c-muted)">
+        <div style="color:var(--c-red);margin-bottom:12px">${ICONS.file}</div>
+        <div style="font-weight:600;margin-bottom:6px;color:var(--c-text)">Gagal memuat dokumen</div>
+        <div style="font-size:12px;max-width:320px;margin:0 auto;line-height:1.6">${msg}</div>
+        <button class="btn btn-secondary btn-sm" style="margin-top:16px" id="btn-retry-pdf">Coba Lagi</button>
+      </div>`;
+    document.getElementById('btn-retry-pdf')?.addEventListener('click', loadPDF);
   }
   loadPDF();
 
   // Download
   document.getElementById('btn-download').addEventListener('click', async () => {
+    const btn = document.getElementById('btn-download');
+    btn.disabled = true;
     try {
+      // Coba dari cache IDB dulu
       let blob = await idb.getBlob(fileId);
-      if (!blob && navigator.onLine) {
+
+      if (!blob) {
+        if (!navigator.onLine) { toast.show('File tidak tersedia saat offline', 'error'); return; }
+        // Download via Appwrite SDK (ArrayBuffer → Blob)
         blob = await aw.downloadFileBlob(fileId);
         await idb.putBlob(fileId, blob);
       }
-      if (!blob) { toast.show('File tidak tersedia untuk diunduh', 'error'); return; }
+
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = doc?.fileName || 'dokumen.pdf';
+      document.body.appendChild(a);
       a.click();
+      setTimeout(() => { a.remove(); URL.revokeObjectURL(a.href); }, 1000);
       await aw.log('download', id);
-    } catch {
-      toast.show('Unduh gagal', 'error');
+      toast.show('Mengunduh...', 'success');
+    } catch (err) {
+      console.error('[Download]', err);
+      toast.show('Unduh gagal: ' + (err.message || 'kesalahan'), 'error');
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -1750,7 +1829,7 @@ async function pageSettings() {
       <div class="card">
         <div style="font-size:13px;font-weight:600;color:var(--c-muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:16px">Tentang Aplikasi</div>
         <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;color:var(--c-muted)">
-          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b2</span></div>
+          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b3</span></div>
           <div style="display:flex;justify-content:space-between"><span>Platform</span><span>PWA (Offline-First)</span></div>
           <div style="display:flex;justify-content:space-between"><span>Backend</span><span>Appwrite Cloud</span></div>
           <div style="display:flex;justify-content:space-between"><span>Cache lokal</span><span>IndexedDB</span></div>
