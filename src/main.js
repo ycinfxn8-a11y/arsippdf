@@ -472,11 +472,12 @@ const idb = {
     const db = await getDB();
     return db.put('pdf_blobs', { fileId, blob, cachedAt: Date.now(), size: blob.size });
   },
-  async getBlob(fileId) {
+  async getBlob(fileId, ignoreTTL = false) {
     const db = await getDB();
     const row = await db.get('pdf_blobs', fileId);
     if (!row) return null;
-    if (Date.now() - row.cachedAt > CFG.blobTTL) {
+    // Skip TTL untuk offline blob (tempId) — jangan hapus saat sync
+    if (!ignoreTTL && Date.now() - row.cachedAt > CFG.blobTTL) {
       await db.delete('pdf_blobs', fileId);
       return null;
     }
@@ -559,7 +560,14 @@ const aw = {
 
   // Storage
   async uploadFile(file, onProgress) {
-    return storage.createFile(CFG.bucketId, ID.unique(), file, undefined, onProgress);
+    // Appwrite SDK v13+: createFile(bucketId, fileId, file, permissions, onProgress)
+    return storage.createFile(
+      CFG.bucketId,
+      ID.unique(),
+      file,
+      [], // permissions — kosong = inherit bucket permission
+      onProgress
+    );
   },
   async deleteFile(fileId) {
     return storage.deleteFile(CFG.bucketId, fileId);
@@ -622,6 +630,10 @@ const sync = {
   async processSyncQueue() {
     if (this.isSyncing || !navigator.onLine) return;
     this.isSyncing = true;
+
+    let successCount = 0;
+    let failCount    = 0;
+
     try {
       const queue = await idb.getQueue();
       if (queue.length === 0) return;
@@ -629,29 +641,90 @@ const sync = {
       toast.show(`Menyinkronkan ${queue.length} perubahan...`, 'info');
 
       for (const item of queue) {
+        // Lewati item yang sudah gagal 3x
         if (item.retryCount >= 3) {
           await idb.dequeue(item.id);
+          failCount++;
           continue;
         }
+
         try {
           switch (item.operation) {
-            case 'create_document':
-              await aw.createDocument(item.payload.data);
+
+            case 'create_document': {
+              const d       = item.payload.data;
+              // tempId disimpan eksplisit di payload, fallback ke d.fileId
+              const tempId  = item.payload.tempId || d.fileId;
+
+              // 1. Ambil blob dari IDB — ignoreTTL=true agar offline blob tidak terhapus
+              const blob = await idb.getBlob(tempId, true);
+              if (!blob) throw new Error(`Blob offline tidak ditemukan (tempId: ${tempId}). Mungkin sudah terhapus.`);
+
+              console.log(`[Sync] Upload file: ${d.fileName} (${(blob.size/1024).toFixed(1)} KB)`);
+
+              // 2. Upload file ke Appwrite Storage
+              const file    = new File([blob], d.fileName, { type: 'application/pdf' });
+              const fileRes = await aw.uploadFile(file);
+              console.log(`[Sync] File uploaded: ${fileRes.$id}`);
+
+              // 3. Bersihkan field yang bukan attribute Appwrite
+              const { id: _id, syncStatus: _s, $createdAt: _c, $updatedAt: _u,
+                      $permissions: _p, $collectionId: _col, $databaseId: _db,
+                      cachedAt: _ca, ...cleanData } = d;
+
+              // 4. Simpan dokumen ke Appwrite DB dengan fileId asli
+              const created = await aw.createDocument({
+                ...cleanData,
+                fileId: fileRes.$id,
+              });
+
+              // 5. Update IDB: hapus meta lama (tempId), simpan yang baru
+              await idb.deleteMeta(tempId);
+              await idb.deleteBlob(tempId);
+              await idb.putMeta({ ...created, syncStatus: 'synced' });
+
+              // 6. Cache blob dengan fileId asli
+              await idb.putBlob(fileRes.$id, blob);
+
+              // 7. Update state lokal: ganti dokumen tempId → created
+              const idx = store.state.documents.findIndex(doc => doc.id === tempId || doc.$id === tempId);
+              if (idx !== -1) store.state.documents.splice(idx, 1, created);
+              else store.state.documents.unshift(created);
+
               break;
+            }
+
             case 'update_document':
               await aw.updateDocument(item.payload.id, item.payload.data);
               break;
+
             case 'delete_document':
-              await aw.deleteDocument(item.payload.id);
+              await aw.deleteDocument(item.payload.id).catch(() => {});
               await aw.deleteFile(item.payload.fileId).catch(() => {});
               break;
           }
+
           await idb.dequeue(item.id);
+          successCount++;
+
         } catch (e) {
+          console.error(`[Sync] Gagal item ${item.id} (${item.operation}):`, e);
+          // Tampilkan pesan error yang lebih informatif di toast
+          const errMsg = e?.response?.message || e?.message || 'unknown error';
+          console.error(`[Sync] Detail: ${errMsg}`);
           await idb.updateQueueRetry(item);
+          failCount++;
         }
       }
-      toast.show('Sinkronisasi selesai', 'success');
+
+      if (successCount > 0 && failCount === 0) {
+        toast.show(`${successCount} perubahan berhasil disinkronkan`, 'success');
+      } else if (successCount > 0 && failCount > 0) {
+        toast.show(`${successCount} berhasil, ${failCount} gagal disinkronkan`, 'warning');
+      } else if (failCount > 0) {
+        toast.show(`Sinkronisasi gagal (${failCount} item)`, 'error');
+      }
+
       await store.loadDocuments();
     } finally {
       this.isSyncing = false;
@@ -659,9 +732,10 @@ const sync = {
   },
 
   init() {
-    window.addEventListener('online',  () => {
+    window.addEventListener('online', () => {
       renderOfflineBanner(false);
-      this.processSyncQueue();
+      // Tunggu 1.5 detik agar koneksi benar-benar stabil sebelum sync
+      setTimeout(() => this.processSyncQueue(), 1500);
     });
     window.addEventListener('offline', () => {
       renderOfflineBanner(true);
@@ -1469,20 +1543,46 @@ function pageUpload() {
       if (!navigator.onLine) {
         // Offline: simpan blob lokal + enqueue
         const blobCopy = new Blob([await selectedFile.arrayBuffer()], { type: 'application/pdf' });
-        const tempId = `offline_${Date.now()}`;
+        const tempId   = `offline_${Date.now()}`;
         await idb.putBlob(tempId, blobCopy);
 
-        const docData = {
+        // docMeta: data yang ditampilkan di UI lokal (boleh ada field IDB)
+        const docMeta = {
           id: tempId,
-          title, description: desc, fileId: tempId,
-          fileName: selectedFile.name, fileSize: selectedFile.size,
-          mimeType: 'application/pdf', categoryId: catId || null,
-          tags, isPublic, uploadedBy: store.state.user.$id,
-          syncStatus: 'pending', $createdAt: new Date().toISOString(),
+          $id: tempId,
+          title,
+          description:  desc || null,
+          fileId:       tempId,     // sementara, akan diganti saat sync
+          fileName:     selectedFile.name,
+          fileSize:     selectedFile.size,
+          mimeType:     'application/pdf',
+          categoryId:   catId || null,
+          tags,
+          isPublic,
+          uploadedBy:   store.state.user.$id,
+          viewCount:    0,
+          syncStatus:   'pending',
+          $createdAt:   new Date().toISOString(),
         };
-        await idb.putMeta(docData);
-        await idb.enqueue({ operation: 'create_document', payload: { data: docData } });
-        store.state.documents.unshift(docData);
+
+        // payload queue: hanya field Appwrite attribute (tanpa id, syncStatus, dll)
+        const queuePayload = {
+          title,
+          description:  desc || null,
+          fileId:       tempId,     // sync engine akan replace ini dengan ID asli
+          fileName:     selectedFile.name,
+          fileSize:     selectedFile.size,
+          mimeType:     'application/pdf',
+          categoryId:   catId || null,
+          tags,
+          isPublic,
+          uploadedBy:   store.state.user.$id,
+          viewCount:    0,
+        };
+
+        await idb.putMeta(docMeta);
+        await idb.enqueue({ operation: 'create_document', payload: { data: queuePayload, tempId } });
+        store.state.documents.unshift(docMeta);
         toast.show('Disimpan offline, akan disinkronkan saat online', 'warning');
         router.navigate('documents');
         return;
@@ -1829,7 +1929,7 @@ async function pageSettings() {
       <div class="card">
         <div style="font-size:13px;font-weight:600;color:var(--c-muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:16px">Tentang Aplikasi</div>
         <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;color:var(--c-muted)">
-          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b4</span></div>
+          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b7</span></div>
           <div style="display:flex;justify-content:space-between"><span>Platform</span><span>PWA (Offline-First)</span></div>
           <div style="display:flex;justify-content:space-between"><span>Backend</span><span>Appwrite Cloud</span></div>
           <div style="display:flex;justify-content:space-between"><span>Cache lokal</span><span>IndexedDB</span></div>
