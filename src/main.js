@@ -38,6 +38,63 @@ const CFG = {
   blobTTL:     7 * 24 * 60 * 60 * 1000, // 7 hari
 };
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1b. CONNECTIVITY — real network check (bukan sekadar isOnline())
+// ─────────────────────────────────────────────────────────────────────────────
+const net = {
+  _online: navigator.onLine,
+  _listeners: [],
+
+  get online() { return this._online; },
+
+  // Real connectivity check — fetch ke Appwrite endpoint
+  async check() {
+    if (!navigator.onLine) {
+      this._set(false);
+      return false;
+    }
+    try {
+      const url = `${CFG.endpoint}/health`;
+      const res = await fetch(url, {
+        method: 'HEAD',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(5000),
+      });
+      this._set(res.ok || res.status < 500);
+      return this._online;
+    } catch {
+      this._set(false);
+      return false;
+    }
+  },
+
+  _set(value) {
+    const changed = this._online !== value;
+    this._online  = value;
+    if (changed) this._listeners.forEach(fn => fn(value));
+  },
+
+  onChange(fn) { this._listeners.push(fn); },
+
+  startPolling(interval = 30000) {
+    this.check();
+    setInterval(() => this.check(), interval);
+  },
+};
+
+// isOnline() selalu baca net._online (real state, bukan navigator.onLine)
+// Ini agar upload offline benar-benar mendeteksi kondisi offline
+const isOnline = () => net._online;
+
+// Tangkap browser offline/online event — update net._online segera
+window.addEventListener('offline', () => {
+  net._set(false); // langsung false, tanpa fetch
+});
+window.addEventListener('online', () => {
+  net.check(); // verifikasi dulu sebelum set true
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 2. SVG ICONS
 // ─────────────────────────────────────────────────────────────────────────────
@@ -628,7 +685,7 @@ const sync = {
   isSyncing: false,
 
   async processSyncQueue() {
-    if (this.isSyncing || !navigator.onLine) return;
+    if (this.isSyncing || !net.online) return;
     this.isSyncing = true;
 
     let successCount = 0;
@@ -732,15 +789,18 @@ const sync = {
   },
 
   init() {
-    window.addEventListener('online', () => {
-      renderOfflineBanner(false);
-      // Tunggu 1.5 detik agar koneksi benar-benar stabil sebelum sync
-      setTimeout(() => this.processSyncQueue(), 1500);
+    // Pantau perubahan status koneksi real
+    net.onChange((online) => {
+      // Update banner
+      renderOfflineBanner(!online);
+      if (online) {
+        toast.show('Koneksi kembali. Menyinkronkan...', 'success');
+        setTimeout(() => this.processSyncQueue(), 1500);
+      } else {
+        toast.show('Koneksi terputus. Mode offline aktif.', 'warning');
+      }
     });
-    window.addEventListener('offline', () => {
-      renderOfflineBanner(true);
-    });
-    // Service Worker background sync callback
+    // Service Worker background sync
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', (e) => {
         if (e.data?.type === 'SYNC_QUEUE') this.processSyncQueue();
@@ -774,7 +834,7 @@ const store = {
 
   async init() {
     try {
-      if (navigator.onLine) {
+      if (isOnline()) {
         // Online: fetch dari Appwrite, update cache
         const user = await aw.getUser();
         localStorage.setItem('cached_user', JSON.stringify(user));
@@ -809,7 +869,7 @@ const store = {
   async loadDocuments() {
     this.setState({ loading: true });
     try {
-      if (navigator.onLine) {
+      if (isOnline()) {
         const res = await aw.listDocuments([Query.orderDesc('$createdAt'), Query.limit(100)]);
         const docs = res.documents;
         for (const d of docs) await idb.putMeta(d);
@@ -828,7 +888,7 @@ const store = {
 
   async loadCategories() {
     try {
-      if (navigator.onLine) {
+      if (isOnline()) {
         const res = await aw.listCategories();
         const cats = res.documents;
         for (const c of cats) await idb.putCategory(c);
@@ -988,7 +1048,7 @@ function renderSidebar(activePath) {
 // ── Shell Layout ───────────────────────────────────────────────────────────
 function renderShell(activePath, topbarTitle, contentHtml, topbarActionsHtml = '') {
   document.getElementById('app').innerHTML = `
-    ${!navigator.onLine ? `<div id="offline-banner" class="offline-banner">${ICONS.wifi_off}<span>Anda sedang offline. Data dari cache lokal.</span></div>` : ''}
+    ${!isOnline() ? `<div id="offline-banner" class="offline-banner">${ICONS.wifi_off}<span>Anda sedang offline. Data dari cache lokal.</span></div>` : ''}
     <div class="app-shell">
       ${renderSidebar(activePath)}
       <div class="main-content" id="main-content">
@@ -1220,7 +1280,7 @@ async function pageDashboard() {
   renderShell('dashboard', 'Beranda', `
     <div class="page-header">
       <div class="page-title">Selamat datang, ${store.state.user?.name?.split(' ')[0] || 'Pengguna'}</div>
-      <div class="page-subtitle">${fmtDate(new Date())} — ${navigator.onLine ? 'Terhubung ke server' : 'Mode offline'}</div>
+      <div class="page-subtitle">${fmtDate(new Date())} — ${isOnline() ? 'Terhubung ke server' : 'Mode offline'}</div>
     </div>
 
     <div class="stats-grid">
@@ -1241,10 +1301,10 @@ async function pageDashboard() {
       </div>
       <div class="card stat-card">
         <div class="stat-label">Status</div>
-        <div class="stat-value" style="font-size:20px;color:${navigator.onLine ? 'var(--c-green)' : 'var(--c-yellow)'}">
-          ${navigator.onLine ? 'Online' : 'Offline'}
+        <div class="stat-value" style="font-size:20px;color:${isOnline() ? 'var(--c-green)' : 'var(--c-yellow)'}">
+          ${isOnline() ? 'Online' : 'Offline'}
         </div>
-        <div class="stat-sub">${navigator.onLine ? 'Data tersinkronisasi' : 'Cache lokal aktif'}</div>
+        <div class="stat-sub">${isOnline() ? 'Data tersinkronisasi' : 'Cache lokal aktif'}</div>
       </div>
     </div>
 
@@ -1421,7 +1481,7 @@ async function pageDocuments() {
 
       btn.disabled = true;
       try {
-        if (navigator.onLine) {
+        if (isOnline()) {
           await aw.deleteDocument(id);
           await aw.deleteFile(fid).catch(() => {});
         } else {
@@ -1566,7 +1626,11 @@ function pageUpload() {
     };
 
     try {
-      if (!navigator.onLine) {
+      // Cek koneksi real-time sebelum memutuskan branch online/offline
+      // Hindari nilai stale net._online yang belum terupdate
+      const reallyOnline = navigator.onLine ? await net.check() : false;
+
+      if (!reallyOnline) {
         // Offline: simpan blob lokal + enqueue
         const blobCopy = new Blob([await selectedFile.arrayBuffer()], { type: 'application/pdf' });
         const tempId   = `offline_${Date.now()}`;
@@ -1644,6 +1708,43 @@ function pageUpload() {
       toast.show('Dokumen berhasil diupload!', 'success');
       setTimeout(() => router.navigate('documents'), 800);
     } catch (e) {
+      console.error('[Upload] error:', e);
+      // Network error saat dikira online → fallback simpan offline
+      const isNetErr = e instanceof TypeError || (e.message || '').toLowerCase().includes('fetch');
+      if (isNetErr && selectedFile) {
+        try {
+          const blobCopy     = new Blob([await selectedFile.arrayBuffer()], { type: 'application/pdf' });
+          const tempId       = `offline_${Date.now()}`;
+          await idb.putBlob(tempId, blobCopy);
+          const title2       = document.getElementById('inp-title')?.value.trim() || selectedFile.name.replace(/\.pdf$/i,'');
+          const desc2        = document.getElementById('inp-desc')?.value.trim()  || null;
+          const catId2       = document.getElementById('sel-cat')?.value          || null;
+          const isPublic2    = document.getElementById('chk-public')?.checked     ?? false;
+          const tags2        = (document.getElementById('inp-tags')?.value || '').split(',').map(t => t.trim()).filter(Boolean);
+          const docMeta = {
+            id: tempId, $id: tempId, title: title2, description: desc2,
+            fileId: tempId, fileName: selectedFile.name, fileSize: selectedFile.size,
+            mimeType: 'application/pdf', categoryId: catId2, tags: tags2, isPublic: isPublic2,
+            uploadedBy: store.state.user.$id, viewCount: 0,
+            syncStatus: 'pending', $createdAt: new Date().toISOString(),
+          };
+          const queuePayload = {
+            title: title2, description: desc2, fileId: tempId,
+            fileName: selectedFile.name, fileSize: selectedFile.size,
+            mimeType: 'application/pdf', categoryId: catId2, tags: tags2, isPublic: isPublic2,
+            uploadedBy: store.state.user.$id, viewCount: 0,
+          };
+          await idb.putMeta(docMeta);
+          await idb.enqueue({ operation: 'create_document', payload: { data: queuePayload, tempId } });
+          store.state.documents.unshift(docMeta);
+          net._set(false); // update status koneksi
+          toast.show('Koneksi gagal. Dokumen disimpan offline, akan disinkronkan saat online.', 'warning');
+          router.navigate('documents');
+          return;
+        } catch (fb) {
+          console.error('[Upload] fallback offline gagal:', fb);
+        }
+      }
       toast.show('Upload gagal: ' + (e.message || 'Terjadi kesalahan'), 'error');
       btnUpload.disabled = false;
       btnUpload.innerHTML = `${ICONS.upload} Upload Dokumen`;
@@ -1693,7 +1794,7 @@ async function pageViewer({ id, fileId }) {
         await idb.deleteBlob(fileId);
       }
 
-      if (!navigator.onLine) {
+      if (!isOnline()) {
         showPDFError('File belum tersedia offline. Buka dokumen ini saat online terlebih dahulu.');
         return;
       }
@@ -1766,7 +1867,7 @@ async function pageViewer({ id, fileId }) {
       let blob = await idb.getBlob(fileId);
 
       if (!blob) {
-        if (!navigator.onLine) { toast.show('File tidak tersedia saat offline', 'error'); return; }
+        if (!isOnline()) { toast.show('File tidak tersedia saat offline', 'error'); return; }
         // Download via Appwrite SDK (ArrayBuffer → Blob)
         blob = await aw.downloadFileBlob(fileId);
         await idb.putBlob(fileId, blob);
@@ -1790,7 +1891,7 @@ async function pageViewer({ id, fileId }) {
 
   // Share
   document.getElementById('btn-share').addEventListener('click', async () => {
-    if (!navigator.onLine) { toast.show('Berbagi tidak tersedia saat offline', 'warning'); return; }
+    if (!isOnline()) { toast.show('Berbagi tidak tersedia saat offline', 'warning'); return; }
     try {
       const token = crypto.randomUUID();
       await databases.createDocument(CFG.dbId, CFG.colLinks, ID.unique(), {
@@ -1955,7 +2056,7 @@ async function pageSettings() {
       <div class="card">
         <div style="font-size:13px;font-weight:600;color:var(--c-muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:16px">Tentang Aplikasi</div>
         <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;color:var(--c-muted)">
-          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b8</span></div>
+          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b10</span></div>
           <div style="display:flex;justify-content:space-between"><span>Platform</span><span>PWA (Offline-First)</span></div>
           <div style="display:flex;justify-content:space-between"><span>Backend</span><span>Appwrite Cloud</span></div>
           <div style="display:flex;justify-content:space-between"><span>Cache lokal</span><span>IndexedDB</span></div>
@@ -2221,6 +2322,14 @@ async function main() {
   injectStyles();
   toast.init();
   registerRoutes();
+
+  // Cek koneksi nyata, lalu mulai polling setiap 30 detik
+  await net.check();
+  net.startPolling(30000);
+
+  // Tampilkan banner jika saat ini offline
+  if (!net.online) renderOfflineBanner(true);
+
   sync.init();
 
   // Register Service Worker
@@ -2250,8 +2359,6 @@ async function main() {
     router.navigate('login');
   }
 
-  // Offline banner on load
-  if (!navigator.onLine) renderOfflineBanner(true);
 }
 
 main();
