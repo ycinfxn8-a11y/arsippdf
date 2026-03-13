@@ -774,12 +774,35 @@ const store = {
 
   async init() {
     try {
-      const user = await aw.getUser();
-      this.setState({ user });
+      if (navigator.onLine) {
+        // Online: fetch dari Appwrite, update cache
+        const user = await aw.getUser();
+        localStorage.setItem('cached_user', JSON.stringify(user));
+        this.setState({ user });
+      } else {
+        // Offline: restore dari localStorage cache
+        const cached = localStorage.getItem('cached_user');
+        if (cached) {
+          this.setState({ user: JSON.parse(cached) });
+        } else {
+          // Belum pernah login sama sekali
+          this.setState({ user: null });
+          return;
+        }
+      }
       await this.loadDocuments();
       await this.loadCategories();
-    } catch {
-      this.setState({ user: null });
+    } catch (e) {
+      // Jika fetch gagal (misal timeout), coba fallback ke cache
+      const cached = localStorage.getItem('cached_user');
+      if (cached) {
+        console.warn('[Store] getUser gagal, pakai cached user:', e.message);
+        this.setState({ user: JSON.parse(cached) });
+        await this.loadDocuments();
+        await this.loadCategories();
+      } else {
+        this.setState({ user: null });
+      }
     }
   },
 
@@ -989,6 +1012,7 @@ function renderShell(activePath, topbarTitle, contentHtml, topbarActionsHtml = '
   document.getElementById('user-card')?.addEventListener('click', async () => {
     if (await confirm('Keluar', 'Yakin ingin keluar dari akun?')) {
       await aw.logout().catch(() => {});
+      localStorage.removeItem('cached_user');
       store.setState({ user: null });
       router.navigate('login');
     }
@@ -1086,6 +1110,7 @@ function pageLogin() {
     try {
       await aw.login(email, pass);
       const user = await aw.getUser();
+      localStorage.setItem('cached_user', JSON.stringify(user));
       store.setState({ user });
       await store.loadDocuments();
       await store.loadCategories();
@@ -1168,6 +1193,7 @@ function pageRegister() {
     try {
       await aw.register(name, email, pass);
       const user = await aw.getUser();
+      localStorage.setItem('cached_user', JSON.stringify(user));
       store.setState({ user });
       toast.show('Akun berhasil dibuat!', 'success');
       router.navigate('dashboard');
@@ -1929,7 +1955,7 @@ async function pageSettings() {
       <div class="card">
         <div style="font-size:13px;font-weight:600;color:var(--c-muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:16px">Tentang Aplikasi</div>
         <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;color:var(--c-muted)">
-          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b7</span></div>
+          <div style="display:flex;justify-content:space-between"><span>Versi</span><span>1.0.0 b8</span></div>
           <div style="display:flex;justify-content:space-between"><span>Platform</span><span>PWA (Offline-First)</span></div>
           <div style="display:flex;justify-content:space-between"><span>Backend</span><span>Appwrite Cloud</span></div>
           <div style="display:flex;justify-content:space-between"><span>Cache lokal</span><span>IndexedDB</span></div>
